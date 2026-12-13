@@ -19,7 +19,6 @@
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_PNG
 #include "stb_image.h"
-
 #ifndef DWMWA_EXTENDED_FRAME_BOUNDS
 #define DWMWA_EXTENDED_FRAME_BOUNDS 9
 #endif
@@ -153,6 +152,7 @@ static double g_lawn = 0.55;                    // 草坪：草的浓密度 / �
 static double g_plantMul = 1.0;                 // 花朵大小（窗台上的花）
 
 static HWND  g_target = nullptr;        // 当前停靠的窗口
+static bool  g_pinCatToDesktop = false; // 固定在桌面底部，不自动爬上窗口
 static int   g_edgeY = 0;               // 停靠水平线的屏幕 y
 static int   g_edgeX0 = 0, g_edgeX1 = 0;// 可走动范围
 static RECT  g_targetRect = { 0, 0, 0, 0 };
@@ -171,6 +171,7 @@ static int   g_dir = 1;
 static double g_walkSpeed = 62.0;       // px/秒（DIP 会被 dpi 放大）——散步是慢悠悠的，不是赶路
 
 static bool  g_dragging = false;
+static bool  g_spriteMouseDown = false;
 // 松手下落补间（避免"瞬移"到窗口边沿）
 static bool   g_dropFalling = false;
 static bool   g_forceYActive = false;
@@ -418,7 +419,17 @@ static void RaiseStack() {
     // 否则它们压不到那个铺满全屏的最大化窗口上，整只猫就藏在窗口后面（用户报的"草坪没显示"）。
     // 正常挂窗口时仍旧只是"压在目标窗口之上"，别的窗口盖过来时猫照样会被盖住，符合直觉。
     HWND base = (g_dragging || !g_target || g_gardenMode == 1) ? HWND_TOPMOST : g_target;
-    if (g_garden && g_gardenVisible) {
+    if (g_pinCatToDesktop) {
+        if (g_garden && g_gardenVisible) {
+            HWND gardenBase = g_gardenMode == 1 ? HWND_TOPMOST :
+                ((g_gardenHost && IsWindow(g_gardenHost)) ? g_gardenHost : g_gardenWin);
+            if (gardenBase)
+                SetWindowPos(g_garden, gardenBase, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
+        SetWindowPos(g_sprite, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    } else if (g_garden && g_gardenVisible) {
         if (g_pourFront) {                 // 倒水：猫在最前，花在它后面
             SetWindowPos(g_sprite, base, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
@@ -833,6 +844,7 @@ static void EnsurePlanLoaded() {
 static void LoadConfig() {
     WCHAR path[MAX_PATH]; ConfigPath(path, MAX_PATH);
     if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return;
+    g_pinCatToDesktop = GetPrivateProfileIntW(L"display", L"pinCatToDesktop", 0, path) != 0;
     // cat 存的是千分比（1250 = 1.25×）；老配置里是 0/1/2 三档，统一迁移到新的默认"大"
     int cat = (int)GetPrivateProfileIntW(L"size", L"cat", 1250, path);
     if (cat >= 0 && cat <= 2) cat = 1250;
@@ -862,6 +874,7 @@ static void LoadConfig() {
     WCHAR plan[1024] = { 0 };
     GetPrivateProfileStringW(L"flowers", L"plan", L"", plan, 1024, path);
     if (plan[0]) ParsePlanText(plan);
+    Log("config display pinCatToDesktop=%d", g_pinCatToDesktop ? 1 : 0);
 }
 
 static void SaveConfig() {
@@ -884,6 +897,7 @@ static void SaveConfig() {
     WritePrivateProfileStringW(L"size", L"lawn", v, path);
     _snwprintf(v, 16, L"%d", (int)std::lround(g_plantMul * 1000.0));
     WritePrivateProfileStringW(L"size", L"plant", v, path);
+    WritePrivateProfileStringW(L"display", L"pinCatToDesktop", g_pinCatToDesktop ? L"1" : L"0", path);
     // 每朵花手选的物种
     WCHAR slots[160] = { 0 };
     for (int i = 0; i < 12; ++i) {
@@ -1063,6 +1077,18 @@ static void EnterState(int s);      // 前置声明：UpdateEdge 里"地面没�
 static void UpdateEdge() {
 
     RECT r;
+    if (g_pinCatToDesktop) {
+        RECT wa; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+        g_target = nullptr;
+        g_targetRect = wa;
+        g_edgeY = DeskFloorY(wa.bottom);
+        g_edgeX0 = wa.left + (int)(40 * g_dpi / 96.0);
+        g_edgeX1 = wa.right - (int)(40 * g_dpi / 96.0);
+        if (g_edgeX1 < g_edgeX0) g_edgeX1 = g_edgeX0;
+        if (g_x < g_edgeX0) g_x = (double)g_edgeX0;
+        if (g_x > g_edgeX1) g_x = (double)g_edgeX1;
+        return;
+    }
     // 目标窗口"没了"的三种样子都要认：句柄失效、被最小化、被藏掉/尺寸塌成 0（DWM 会给个 0,0 的假矩形）
     bool hadTarget = g_target != nullptr;
     bool hasTarget = g_target && IsWindow(g_target) && IsWindowVisible(g_target) && !IsIconic(g_target)
@@ -1133,6 +1159,24 @@ static void UpdateEdge() {
     }
     if (g_x < g_edgeX0) g_x = (double)g_edgeX0;
     if (g_x > g_edgeX1) g_x = (double)g_edgeX1;
+}
+
+static void SetCatDesktopPinned(bool pinned) {
+    if (g_pinCatToDesktop == pinned) return;
+    g_pinCatToDesktop = pinned;
+    g_target = nullptr;
+    g_stayWin = nullptr; g_stayPid = 0;
+    g_homeWin = nullptr;
+    g_goHomeAt = 0; g_walkHome = false; g_walkTray = false; g_climbUp = false; g_ledgeUp = false;
+    g_dropFalling = false; g_forceYActive = false;
+    g_job = 0; g_jobPlant = -1; g_jobWin = nullptr; SetPourFront(false);
+    g_thrown = false; g_rotMode = false; g_rotSettle = false;
+    g_rotAng = 0.0; g_rotOmega = 0.0; g_skidVX = 0.0;
+    g_targetHoldUntil = 0;
+    g_lastTargetCheck = pinned ? GetTickCount64() : 0;
+    if (pinned) g_x = (double)HomeX();
+    UpdateEdge();
+    EnterState(A_IDLE);
 }
 
 static int MonitorDpi(HWND h) {
@@ -3172,7 +3216,13 @@ static void Tick() {
     if (g_paused) { ShowWindow(g_sprite, SW_HIDE); HideGarden(); return; }
 
     // 目标窗口轮询（400ms）；正在自己走回家/爬墙时别来抢，否则走一半就被拽回窗口上
-    if (now - g_lastTargetCheck > 400 && now >= g_targetHoldUntil && !g_walkHome && !g_climbUp) {
+    if (g_pinCatToDesktop && !g_dragging && !g_dropFalling && !g_thrown && !g_rotSettle
+        && now - g_lastTargetCheck > 400) {
+        g_lastTargetCheck = now;
+        UpdateEdge();
+    }
+    if (!g_pinCatToDesktop && now - g_lastTargetCheck > 400 && now >= g_targetHoldUntil
+        && !g_walkHome && !g_climbUp) {
         g_lastTargetCheck = now;
         HWND t = PickTarget();
         if (!t) {
@@ -3231,7 +3281,7 @@ static void Tick() {
     {
         POINT c; GetCursorPos(&c); cx = c.x; cy = c.y;
     }
-    bool lbtn = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+    bool lbtn = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 || g_spriteMouseDown;
     // 光标速度：鼠标慢慢挪 = 虫子停在花上，快点划过去 = 蝴蝶在飞（决定追得勤不勤）
     if (g_ptrPrevX < -1e8) { g_ptrPrevX = cx; g_ptrPrevY = cy; g_ptrSpeed = 0; g_ptrVX = 0; g_ptrVY = 0; }
     else {
@@ -3250,7 +3300,8 @@ static void Tick() {
         g_ptrPrevX = cx; g_ptrPrevY = cy;
     }
     static bool prevDown = false;
-    if (!g_dragging && lbtn && !prevDown) {        bool on = CursorOnCat(cx, cy);
+    if (!g_dragging && lbtn && (!prevDown || g_spriteMouseDown)) {
+        bool on = g_spriteMouseDown || CursorOnCat(cx, cy);
         Log("click at %d,%d onCat=%d", cx, cy, (int)on);
         if (on) {
             g_dragging = true;
@@ -3347,8 +3398,11 @@ static void Tick() {
                 // 落点：先看松手点是不是压在某个窗口上（压着就落在那个窗口的顶沿，别穿过去），
                 // 松手点在空中才去找"下方最近的窗口顶沿"；都没有就落到任务栏上沿
                 int landTop = 0;
-                HWND land = FindWindowUnderPoint(cx, cy, &landTop);
-                if (!land) land = FindEdgeBelow(cx, cy, &landTop);
+                HWND land = nullptr;
+                if (!g_pinCatToDesktop) {
+                    land = FindWindowUnderPoint(cx, cy, &landTop);
+                    if (!land) land = FindEdgeBelow(cx, cy, &landTop);
+                }
                 if (land) {
                     g_target = land;
                     g_stayWin = nullptr; g_stayPid = 0;
@@ -3363,8 +3417,9 @@ static void Tick() {
                     RECT wa; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
                     g_target = nullptr;
                     // 回家优先回"有草坪的那个窗口"，别去追一个空前台窗口
-                    SetStayWin((g_gardenWin && IsWindow(g_gardenWin) && !IsIconic(g_gardenWin))
-                              ? g_gardenWin : PickTarget());   // 记住当前前台窗口，用户不换窗口就别自己爬回去
+                    if (g_pinCatToDesktop) SetStayWin(nullptr);
+                    else SetStayWin((g_gardenWin && IsWindow(g_gardenWin) && !IsIconic(g_gardenWin))
+                                   ? g_gardenWin : PickTarget());   // 记住当前前台窗口，用户不换窗口就别自己爬回去
                     g_edgeY = DeskFloorY(wa.bottom);
                     g_edgeX0 = wa.left + 40;
                     g_edgeX1 = wa.right - 40;
@@ -3389,7 +3444,8 @@ static void Tick() {
                 g_thrown = true;
                 g_bounces = 0;
                 // 记住"自己那个窗口"：只有它的顶沿能接住飞回来的猫，别的窗口一律穿过去
-                g_thrHome = (IsValidTarget(g_target) ? g_target :
+                g_thrHome = g_pinCatToDesktop ? nullptr :
+                            (IsValidTarget(g_target) ? g_target :
                              (g_gardenWin && IsValidTarget(g_gardenWin) ? g_gardenWin : nullptr));
                 g_thrPrevFootY = (double)g_edgeY;
                 g_rotMode = true;
@@ -3808,7 +3864,7 @@ static void Tick() {
     }
 
     // —— 回窗：落到桌面/任务栏几秒后，自己走向最近窗口的侧边，再贴着边爬上去 ——
-    if (!g_dragging && !g_dropFalling && !g_climbUp && !g_target) {
+    if (!g_pinCatToDesktop && !g_dragging && !g_dropFalling && !g_climbUp && !g_target) {
         if (g_goHomeAt && now >= g_goHomeAt) {
             g_homeWin = FindWindowAtColumn((int)g_x, g_edgeY - (int)(6 * g_dpi / 96.0));
             if (!g_homeWin) g_homeWin = FindNearestWindow((int)g_x, g_edgeY - (int)(6 * g_dpi / 96.0));
@@ -4161,7 +4217,7 @@ static void Tick() {
             RotCanvasSize(CurrentBitmap(), g_rotAng, &kw, &kh);
             double footY = g_rotCy + kh / 2.0;
             RECT hr;
-            if (g_thrHome && IsValidTarget(g_thrHome) && g_thrVY > 0.0
+            if (!g_pinCatToDesktop && g_thrHome && IsValidTarget(g_thrHome) && g_thrVY > 0.0
                 && GetWindowRect(g_thrHome, &hr)
                 && g_thrPrevFootY < (double)hr.top && footY >= (double)hr.top
                 && g_rotCx > (double)hr.left - kw * 0.35
@@ -4229,13 +4285,14 @@ static void Tick() {
                 g_edgeY = DeskFloorY((int)std::lround(F));         // 站在任务栏"顶面"（或草坪顶上），不压在任务栏上沿
                 g_target = nullptr;
                 // 摔在桌面上：先躺一会儿（晕眩），用户不换窗口就别自己爬回去
-                SetStayWin((g_gardenWin && IsWindow(g_gardenWin) && !IsIconic(g_gardenWin))
-                          ? g_gardenWin : PickTarget());
+                if (g_pinCatToDesktop) SetStayWin(nullptr);
+                else SetStayWin((g_gardenWin && IsWindow(g_gardenWin) && !IsIconic(g_gardenWin))
+                               ? g_gardenWin : PickTarget());
                 g_edgeX0 = (int)mi.rcWork.left + 40;
                 g_edgeX1 = (int)mi.rcWork.right - 40;
                 if (g_x < g_edgeX0) g_x = (double)g_edgeX0;
                 if (g_x > g_edgeX1) g_x = (double)g_edgeX1;
-                g_goHomeAt = now + 1500 + rand() % 800;   // 缓过来就赶紧找地方爬回去，别杵太久
+                g_goHomeAt = g_pinCatToDesktop ? 0 : now + 1500 + rand() % 800;   // 缓过来就赶紧找地方爬回去，别杵太久
                 g_noWinTries = 0;
                 g_walkTray = false;
                 g_dropFalling = false;
@@ -4373,7 +4430,7 @@ static HDC  g_pDC = nullptr;
 static HBITMAP g_pDib = nullptr, g_pOld = nullptr;
 static void* g_pBits = nullptr;
 static int  g_pW = 0, g_pH = 0;
-static int  g_pHover = -1;          // 0 小猫滑块 1 草坪滑块 2 花朵滑块 3 关闭键
+static int  g_pHover = -1;          // 0-2 滑块 3 关闭 4 重置花园 5 固定桌面
 
 static const COLORREF C_PAPER   = RGB(0xFF, 0xF8, 0xEA);
 static const COLORREF C_PAPER2  = RGB(0xFF, 0xFD, 0xF8);
@@ -4388,8 +4445,8 @@ static const COLORREF C_LEAFDK  = RGB(0x86, 0xB2, 0x5E);
 
 static int PDIP(int v) { return (int)std::lround(v * g_dpi / 96.0); }
 
-// 面板内的几个可点击区域（像素坐标）：0 小猫滑块 1 草坪滑块 2 花朵滑块 3 每排上限 4 重置 5 关闭
-static RECT g_pHit[5];
+// 面板内的可点击区域（像素坐标）：0-2 滑块 3 关闭 4 重置 5 固定桌面
+static RECT g_pHit[6];
 static RECT g_pTrk[3];        // 三条滑轨
 static int  g_pDrag = -1;     // 正在拖的滑块
 static HWND g_panelHwnd = nullptr;   // 面板打开时那只猫待的窗口：重置针对它
@@ -4404,7 +4461,8 @@ static void PanelLayout(int W, int H) {
     g_pHit[1] = RECT{ PDIP(14), PDIP(142), W - PDIP(14), PDIP(178) };
     g_pHit[2] = RECT{ PDIP(14), PDIP(206), W - PDIP(14), PDIP(242) };
     g_pHit[3] = RECT{ W - PDIP(92), H - PDIP(44), W - PDIP(20), H - PDIP(14) };
-    g_pHit[4] = RECT{ PDIP(22), PDIP(258), W - PDIP(22), PDIP(292) };   // 重置当前窗口的花朵
+    g_pHit[4] = RECT{ PDIP(22), PDIP(300), W - PDIP(22), PDIP(334) };   // 重置当前窗口的花朵
+    g_pHit[5] = RECT{ PDIP(22), PDIP(254), W - PDIP(22), PDIP(288) };   // 与重置按钮等宽等高
 }
 
 static HFONT MakeFont(int px, bool bold) {
@@ -4523,12 +4581,13 @@ static void DrawPanel() {
     Row(1, L"草坪（浓密 / 高度）", vs[1], g_lawn, C_STRAWDK);
     Row(2, L"花朵大小", vs[2], (g_plantMul - kPlantMin) / (kPlantMax - kPlantMin), C_LEAFDK);
 
+    Pill(g_pDC, g_pHit[5], L"固定在桌面底部", g_pinCatToDesktop, g_pHover == 5);
     // 分隔 + 「重置当前窗口的花朵」
     {
         HPEN pn = CreatePen(PS_SOLID, 1, RGB(0xE0, 0xD0, 0xB6));
         HGDIOBJ op = SelectObject(g_pDC, pn);
-        MoveToEx(g_pDC, PDIP(22), PDIP(250), nullptr);
-        LineTo(g_pDC, W - PDIP(22), PDIP(250));
+        MoveToEx(g_pDC, PDIP(22), PDIP(294), nullptr);
+        LineTo(g_pDC, W - PDIP(22), PDIP(294));
         SelectObject(g_pDC, op); DeleteObject(pn);
         bool flash = (g_resetFlash != 0) && (GetTickCount64() - g_resetFlash < 1500);
         Pill(g_pDC, g_pHit[4], flash ? L"已重置 ✓" : L"重置当前窗口的花朵", true, g_pHover == 4);
@@ -4587,7 +4646,7 @@ static void PushPanel(int x, int y) {
 
 static void OpenPanel() {
     if (!g_panel) return;
-    g_pW = PDIP(316); g_pH = PDIP(340);
+    g_pW = PDIP(316); g_pH = PDIP(382);
     g_panelHwnd = (g_jobWin && IsWindow(g_jobWin)) ? g_jobWin
                  : ((g_target && IsWindow(g_target)) ? g_target : g_gardenWin);
     if (g_pDib) { if (g_pOld) SelectObject(g_pDC, g_pOld); DeleteObject(g_pDib); g_pDib = nullptr; }
@@ -4686,7 +4745,7 @@ static LRESULT CALLBACK PanelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         int hv = -1;
-        for (int i = 0; i < 5; ++i) { POINT p = { x, y }; if (PtInRect(&g_pHit[i], p)) { hv = i; break; } }
+        for (int i = 0; i < 6; ++i) { POINT p = { x, y }; if (PtInRect(&g_pHit[i], p)) { hv = i; break; } }
         if (hv != g_pHover) { g_pHover = hv; DrawPanel(); RECT r; GetWindowRect(h, &r); PushPanel(r.left, r.top); }
         return 0;
     }
@@ -4703,6 +4762,14 @@ static LRESULT CALLBACK PanelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         POINT p = { x, y };
         if (PtInRect(&g_pHit[3], p)) { Log("panel close"); ClosePanel(); return 0; }
+        if (PtInRect(&g_pHit[5], p)) {
+            SetCatDesktopPinned(!g_pinCatToDesktop);
+            SaveConfig();
+            DrawPanel();
+            RECT r; GetWindowRect(h, &r); PushPanel(r.left, r.top);
+            Log("panel pin desktop=%d", g_pinCatToDesktop ? 1 : 0);
+            return 0;
+        }
         if (PtInRect(&g_pHit[4], p)) {
             // 重置要打"正在显示的那块园子"：猫落在任务栏时园子是挂在桌面窗口上的，
             // 拿 g_panelHwnd（手上那个普通窗口）去重置会找到另一份 Garden，屏幕还是不动
@@ -5289,6 +5356,16 @@ static LRESULT CALLBACK SpriteProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_LBUTTONDOWN:
+        g_spriteMouseDown = true;
+        SetCapture(h);
+        return 0;
+    case WM_LBUTTONUP:
+        g_spriteMouseDown = false;
+        if (GetCapture() == h) ReleaseCapture();
+        return 0;
+    case WM_CAPTURECHANGED:
+    case WM_CANCELMODE:
+        g_spriteMouseDown = false;
         return 0;
     }
     return DefWindowProcW(h, msg, wp, lp);
@@ -5723,7 +5800,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     g_fpDC = CreateCompatibleDC(g_screenDC);
 
     // 初始目标
-    g_target = PickTarget();
+    g_target = g_pinCatToDesktop ? nullptr : PickTarget();
     UpdateEdge();
     g_x = g_target ? (double)((g_edgeX0 + g_edgeX1) / 2) : (double)HomeX();
     EnterState(A_IDLE);
